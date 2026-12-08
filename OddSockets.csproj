@@ -12,12 +12,12 @@
     
     <!-- Package Information -->
     <PackageId>OddSockets.DotNet.SDK</PackageId>
-    <Version>0.1.0-beta.1</Version>
+    <Version>0.1.0-beta.2</Version>
     <Authors>Joe Wee</Authors>
     <Company>Tyga Cloud</Company>
     <Product>OddSockets</Product>
     <Description>Official .NET SDK for OddSockets real-time messaging platform. Provides enterprise-ready real-time messaging with automatic load balancing and failover.</Description>
-    <PackageTags>realtime;messaging;websockets;signalr;pubsub;chat;notifications;dotnet;csharp</PackageTags>
+    <PackageTags>realtime;messaging;websockets;pubsub;chat;notifications;dotnet;csharp</PackageTags>
     <PackageProjectUrl>https://github.com/jyswee/oddsockets-csharp-sdk</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
@@ -92,6 +92,9 @@
   <ItemGroup>
     <!-- Reference-only samples; not part of the shipped assembly. -->
     <Compile Remove="examples/**/*.cs" />
+    <!-- The demo is its own project (demo/demo.csproj), including its build output. -->
+    <Compile Remove="demo/**" />
+    <None Remove="demo/**" />
   </ItemGroup>
 
 </Project>

@@ -125,6 +125,39 @@ public class OddSocketsChannel
     }
 
     /// <summary>
+    /// Sends this channel's subscription again on a new connection, with its original
+    /// options and callback. The worker forgets a connection's subscriptions when it
+    /// goes; the client calls this for every subscribed channel after a reconnect.
+    /// </summary>
+    internal async Task ResubscribeAsync()
+    {
+        if (!_subscribed || _subscribeOptions == null) return;
+
+        await _operationSemaphore.WaitAsync();
+        try
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["channel"] = _name,
+                ["options"] = BuildSubscribeOptions(_subscribeOptions)
+            };
+            await _client.RequestAsync("subscribe", payload, "subscribed", _name, RequestTimeoutMs);
+            _logger.LogInformation("Re-subscribed to channel after reconnect: {ChannelName}", _name);
+        }
+        catch (Exception ex)
+        {
+            // Not subscribed on this connection: IsSubscribed tells the app, and a
+            // later SubscribeAsync goes through instead of returning early.
+            _subscribed = false;
+            _logger.LogError(ex, "Re-subscribe failed for channel '{ChannelName}'", _name);
+        }
+        finally
+        {
+            _operationSemaphore.Release();
+        }
+    }
+
+    /// <summary>
     /// Subscribes to channel messages with a synchronous callback.
     /// </summary>
     /// <param name="callback">The message callback function.</param>

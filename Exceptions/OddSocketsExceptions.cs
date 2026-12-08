@@ -316,6 +316,63 @@ public class OddSocketsMessageException : OddSocketsException
 }
 
 /// <summary>
+/// Lets a TokenProvider signal how long the SDK should wait before retrying a
+/// failed mint (e.g. mirroring an HTTP 429 Retry-After header). The SDK honors
+/// it when re-arming the token refresh timer; without it, retries fall back to
+/// a 30s delay. May also appear as an inner exception. (FEAT-2026-1004-0110)
+/// </summary>
+[Serializable]
+public class TokenRetryAfterException : OddSocketsException
+{
+    /// <summary>
+    /// Gets the requested retry delay in seconds.
+    /// </summary>
+    public int RetryAfterSeconds { get; }
+
+    /// <summary>
+    /// Initializes a new instance of the TokenRetryAfterException class.
+    /// </summary>
+    /// <param name="message">The message that describes the error.</param>
+    /// <param name="retryAfterSeconds">The requested retry delay in seconds.</param>
+    public TokenRetryAfterException(string message, int retryAfterSeconds) : base(message)
+    {
+        RetryAfterSeconds = retryAfterSeconds;
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the TokenRetryAfterException class with an inner exception.
+    /// </summary>
+    /// <param name="message">The message that describes the error.</param>
+    /// <param name="retryAfterSeconds">The requested retry delay in seconds.</param>
+    /// <param name="innerException">The exception that is the cause of the current exception.</param>
+    public TokenRetryAfterException(string message, int retryAfterSeconds, Exception innerException) : base(message, innerException)
+    {
+        RetryAfterSeconds = retryAfterSeconds;
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the TokenRetryAfterException class with serialized data.
+    /// </summary>
+    /// <param name="info">The SerializationInfo that holds the serialized object data about the exception being thrown.</param>
+    /// <param name="context">The StreamingContext that contains contextual information about the source or destination.</param>
+    protected TokenRetryAfterException(SerializationInfo info, StreamingContext context) : base(info, context)
+    {
+        RetryAfterSeconds = info.GetInt32(nameof(RetryAfterSeconds));
+    }
+
+    /// <summary>
+    /// Sets the SerializationInfo with information about the exception.
+    /// </summary>
+    /// <param name="info">The SerializationInfo that holds the serialized object data about the exception being thrown.</param>
+    /// <param name="context">The StreamingContext that contains contextual information about the source or destination.</param>
+    public override void GetObjectData(SerializationInfo info, StreamingContext context)
+    {
+        base.GetObjectData(info, context);
+        info.AddValue(nameof(RetryAfterSeconds), RetryAfterSeconds);
+    }
+}
+
+/// <summary>
 /// Common error codes used throughout the SDK.
 /// </summary>
 public static class ErrorCodes

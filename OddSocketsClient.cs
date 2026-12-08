@@ -40,6 +40,8 @@ public class OddSocketsClient : IDisposable
     private string? _workerId;
     private ConnectionState _connectionState;
     private int _reconnectAttempts;
+    // Set by DisconnectAsync: a connection the app closed is not reconnected.
+    private volatile bool _manualDisconnect;
     private bool _disposed;
     private string _clientIdentifier;
     private object? _sessionInfo;
@@ -172,6 +174,7 @@ public class OddSocketsClient : IDisposable
                 return;
             }
 
+            _manualDisconnect = false;
             _connectionState = ConnectionState.Connecting;
             await EmitEventAsync(EventType.Connected, new { UserId, Timestamp = DateTime.UtcNow });
 
@@ -195,6 +198,13 @@ public class OddSocketsClient : IDisposable
 
                 _connectionState = ConnectionState.Connected;
                 _reconnectAttempts = 0;
+
+                // A new connection starts with no subscriptions on the worker: send
+                // every channel the app had subscribed again (none on a first connect).
+                foreach (var channel in _channels.Values.ToList())
+                {
+                    await channel.ResubscribeAsync();
+                }
 
                 // Start heartbeat
                 StartHeartbeat();
@@ -253,6 +263,7 @@ public class OddSocketsClient : IDisposable
             }
 
             _logger.LogInformation("Disconnecting from OddSockets...");
+            _manualDisconnect = true;
 
             // Stop heartbeat
             StopHeartbeat();
@@ -261,9 +272,17 @@ public class OddSocketsClient : IDisposable
             _tokenRefreshTimer?.Dispose();
             _tokenRefreshTimer = null;
 
-            // Unsubscribe from all channels
+            // Unsubscribe from all channels. A failed or timed-out unsubscribe must not
+            // stop the disconnect: the worker drops the subscriptions with the connection.
             var unsubscribeTasks = _channels.Values.Select(channel => channel.UnsubscribeAsync(cancellationToken));
-            await Task.WhenAll(unsubscribeTasks);
+            try
+            {
+                await Task.WhenAll(unsubscribeTasks);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unsubscribe during disconnect failed; closing the connection anyway");
+            }
 
             // Close socket connection
             if (_socket != null)
@@ -383,7 +402,7 @@ public class OddSocketsClient : IDisposable
 
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{managerUrl}/api/tenant/usage");
         request.Headers.Add("X-API-Key", _config.ApiKey);
-        request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.1");
+        request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.2");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -604,7 +623,7 @@ public class OddSocketsClient : IDisposable
             requestUri += "?" + string.Join("&", queryParams);
 
             using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
-            request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.1");
+            request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.2");
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(_config.Timeout));
@@ -670,12 +689,24 @@ public class OddSocketsClient : IDisposable
             auth["apiKey"] = _config.ApiKey;
         }
 
+        // The SDK owns reconnecting (a fresh worker assignment each time); the
+        // library's own reconnect would revive the old connection next to the new one.
         var options = new SocketIOOptions
         {
             Auth = auth,
             Transport = SocketIOClient.Transport.TransportProtocol.WebSocket,
-            ConnectionTimeout = TimeSpan.FromSeconds(_config.Timeout)
+            ConnectionTimeout = TimeSpan.FromSeconds(_config.Timeout),
+            Reconnection = false
         };
+
+        // Retire the previous connection first so a client never holds two.
+        var old = _socket;
+        _socket = null;
+        if (old != null)
+        {
+            try { await old.DisconnectAsync(); } catch { /* already gone */ }
+            old.Dispose();
+        }
 
         _socket = new SocketIOClient.SocketIO(_workerUrl, options);
 
@@ -711,17 +742,16 @@ public class OddSocketsClient : IDisposable
     private void SetupSocketEventHandlers()
     {
         if (_socket == null) return;
+        var sock = _socket;
 
         _socket.OnDisconnected += async (sender, e) =>
         {
+            // A retired connection, or one the app closed, is not reconnected.
+            if (!ReferenceEquals(sock, _socket) || _manualDisconnect) return;
+
             _connectionState = ConnectionState.Disconnected;
             await EmitEventAsync(EventType.Disconnected, e);
-
-            // Auto-reconnect unless manually disconnected
-            if (e != "io client disconnect")
-            {
-                _ = Task.Run(() => ScheduleReconnectAsync(CancellationToken.None));
-            }
+            _ = Task.Run(() => ScheduleReconnectAsync(CancellationToken.None));
         };
 
         _socket.OnError += async (sender, e) =>
@@ -923,7 +953,7 @@ public class OddSocketsClient : IDisposable
 
         await Task.Delay(TimeSpan.FromMilliseconds(delay), cancellationToken);
 
-        if (_connectionState == ConnectionState.Reconnecting)
+        if (_connectionState == ConnectionState.Reconnecting && !_manualDisconnect)
         {
             try
             {
@@ -1003,13 +1033,30 @@ public class OddSocketsClient : IDisposable
     /// </summary>
     private void ScheduleTokenRefresh()
     {
-        _tokenRefreshTimer?.Dispose();
-        _tokenRefreshTimer = null;
-
-        if (_tokenExpiresAt <= 0) return; // Unknown expiry: cannot schedule.
+        if (_tokenExpiresAt <= 0)
+        {
+            _tokenRefreshTimer?.Dispose();
+            _tokenRefreshTimer = null;
+            return; // Unknown expiry: cannot schedule.
+        }
 
         var delayMs = _tokenExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _config.TokenRefreshLeadMs;
         if (delayMs < 0) delayMs = 0;
+
+        ArmTokenRefresh(delayMs);
+    }
+
+    /// <summary>
+    /// Internal: arms the one-shot refresh timer for <paramref name="delayMs"/>
+    /// milliseconds. On refresh failure the timer is re-armed using the
+    /// provider's <see cref="OddSockets.Exceptions.TokenRetryAfterException"/>
+    /// hint (fallback 30s) while the retry still lands inside the worker's 90s
+    /// stale-while-refresh grace window. (FEAT-2026-1004-0110)
+    /// </summary>
+    private void ArmTokenRefresh(long delayMs)
+    {
+        _tokenRefreshTimer?.Dispose();
+        _tokenRefreshTimer = null;
 
         _tokenRefreshTimer = new Timer(async _ =>
         {
@@ -1034,6 +1081,25 @@ public class OddSocketsClient : IDisposable
             {
                 _logger.LogWarning(ex, "Token refresh failed");
                 await EmitEventAsync(EventType.Error, ex);
+                await EmitEventAsync(EventType.TokenRefreshFailed, ex);
+
+                // Honor a provider Retry-After hint (fallback 30s) and retry as
+                // long as the retry still lands inside the worker's 90s
+                // stale-while-refresh grace past token expiry.
+                var retrySec = 30;
+                for (var e = ex; e != null; e = e.InnerException)
+                {
+                    if (e is OddSockets.Exceptions.TokenRetryAfterException raEx && raEx.RetryAfterSeconds > 0)
+                    {
+                        retrySec = raEx.RetryAfterSeconds;
+                        break;
+                    }
+                }
+                var retryMs = (long)retrySec * 1000;
+                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + retryMs < _tokenExpiresAt + 90000)
+                {
+                    ArmTokenRefresh(retryMs);
+                }
             }
         }, null, (long)delayMs, Timeout.Infinite);
     }

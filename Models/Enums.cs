@@ -80,7 +80,14 @@ public enum EventType
     /// Emitted when a minted realtime token is refreshed ahead of expiry
     /// (token authentication only). (FEAT-2026-0824-0040)
     /// </summary>
-    TokenRefreshed
+    TokenRefreshed,
+
+    /// <summary>
+    /// Emitted when a scheduled token refresh attempt fails; the SDK retries,
+    /// honoring a <see cref="OddSockets.Exceptions.TokenRetryAfterException"/>
+    /// hint when present. (FEAT-2026-1004-0110)
+    /// </summary>
+    TokenRefreshFailed
 }
 
 /// <summary>
@@ -124,6 +131,7 @@ public static class EnumExtensions
             EventType.WorkerAssigned => "worker_assigned",
             EventType.MaxReconnectAttemptsReached => "max_reconnect_attempts_reached",
             EventType.TokenRefreshed => "token_refreshed",
+            EventType.TokenRefreshFailed => "token_refresh_failed",
             _ => "unknown"
         };
     }
