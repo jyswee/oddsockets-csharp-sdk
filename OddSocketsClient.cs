@@ -30,6 +30,10 @@ public class OddSocketsClient : IDisposable
     // Correlates a request (subscribe/publish/get_presence/...) with its worker
     // response event, keyed "responseEvent:channel".
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pendingRequests = new();
+    // The same requests keyed "requestEvent:channel" -> their _pendingRequests key,
+    // so a worker "error" naming {event, channel} fails the matching request now
+    // instead of letting it time out (e.g. a rate-limited publish).
+    private readonly ConcurrentDictionary<string, string> _pendingByRequest = new();
     // Raw named-event listeners for the Socket.IO surface (enhanced broadcasts,
     // request/response events consumed by EnhancedFeatures).
     private readonly ConcurrentDictionary<string, List<Action<JsonElement>>> _rawListeners = new();
@@ -402,7 +406,7 @@ public class OddSocketsClient : IDisposable
 
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{managerUrl}/api/tenant/usage");
         request.Headers.Add("X-API-Key", _config.ApiKey);
-        request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.2");
+        request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.3");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -623,7 +627,7 @@ public class OddSocketsClient : IDisposable
             requestUri += "?" + string.Join("&", queryParams);
 
             using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
-            request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.2");
+            request.Headers.Add("User-Agent", "OddSockets-DotNet-SDK/0.1.0-beta.3");
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(_config.Timeout));
@@ -778,6 +782,26 @@ public class OddSocketsClient : IDisposable
 
             var channelName = TryGetString(data, "channel");
 
+            // 0) A refusal names the request and channel it answers: fail that request.
+            if (eventName == "error" && channelName != null)
+            {
+                var requestEvent = TryGetString(data, "event");
+                if (requestEvent != null &&
+                    _pendingByRequest.TryRemove(requestEvent + ":" + channelName, out var pendingKey) &&
+                    _pendingRequests.TryRemove(pendingKey, out var refused))
+                {
+                    var details = new Dictionary<string, object>();
+                    var limitType = TryGetString(data, "limitType");
+                    if (limitType != null) details["limitType"] = limitType;
+                    if (data.TryGetProperty("retryAfter", out var retryAfter) && retryAfter.ValueKind == JsonValueKind.Number)
+                        details["retryAfter"] = retryAfter.GetDouble();
+                    refused.TrySetException(new OddSocketsException(
+                        TryGetString(data, "message") ?? requestEvent + " refused",
+                        TryGetString(data, "type") ?? "REQUEST_REFUSED",
+                        details));
+                }
+            }
+
             // The worker emits "history" both as the explicit get_history
             // RESPONSE (query:true) and as a fire-and-forget on-join snapshot
             // (~10 msgs, no query flag). Only the query:true response may complete
@@ -905,8 +929,10 @@ public class OddSocketsClient : IDisposable
             throw new OddSocketsConnectionException("Not connected to OddSockets", ErrorCodes.ConnectionFailed);
 
         var key = responseEvent + ":" + channel;
+        var requestKey = emitEvent + ":" + channel;
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingRequests[key] = tcs;
+        _pendingByRequest[requestKey] = key;
 
         try
         {
@@ -921,6 +947,7 @@ public class OddSocketsClient : IDisposable
         finally
         {
             _pendingRequests.TryRemove(key, out _);
+            _pendingByRequest.TryRemove(requestKey, out _);
         }
     }
 
